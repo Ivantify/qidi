@@ -1,193 +1,150 @@
-# QIDI Q2 / Plus4 + QIDI Box + Spoolman (Fluidd) — correct slot-based spool tracking
+# QIDI Box spool tracking for Spoolman
 
-This update helps Spoolman track filament usage correctly on **QIDI printers with QIDI Box** by linking Spoolman spools to **physical Box slots** (Slot 1–4), not to tools (T0–T3).
+Bind each Spoolman ID to a **physical** QIDI Box slot in Fluidd. One Klipper
+configuration restores all selectors and follows the slot that QIDI reports as
+loaded. Tool remaps, an already-loaded print start and automatic reloads do not
+require the slicer to emit an extra T command.
 
-**Why this matters:** on QIDI, the mapping **Tool → Box slot** can change between jobs/sessions. If you assign spools directly to `T0..T3`, your “colors” can look swapped. Slot-based assignment stays correct even when QIDI changes the tool/slot mapping behind the scenes.
+The supplied file exposes eight selectors for two Boxes. On a Q2 with two
+Boxes, ALT Config and Fluidd 1.30.4, we verified automatic spool selection
+after a Klipper restart, restoration of both Boxes, reassignment and clearing
+through Fluidd. All 16 vendor tool commands remained installed. Physical
+cross-Box changes, runout, purge timing and Plus4 compatibility still need
+hardware testing.
 
-✅ Works with **Qidi Studio**, **Orca Slicer**, and any other slicer.  
-✅ Tested: Qidi Q2 (firmware v.1.1.0-1.1.1) + single Qidi Box  
-✅ Also includes a fix for the SAVED_VARIABLES Fluidd 1.30.x bug (used by Qidi) — see https://github.com/fluidd-core/fluidd/pull/1563 — which preserves spool setup across restarts and power cycles.   
-⚠️ Should also work on Plus4 (the Box logic is the same), but not tested yet.   
-⚠️ Do it on your own risk and only when printer idle, and take a backup first. (You’ve been warned.)
+## Before installing
 
----
+- Confirm that [Moonraker Spoolman](https://moonraker.readthedocs.io/en/latest/configuration/#spoolman)
+  is connected. The tracker calls `spoolman_set_active_spool` directly.
+  Existing `SET_ACTIVE_SPOOL` and `CLEAR_ACTIVE_SPOOL` macros may stay.
+- Klipper needs `[save_variables]`, `[print_stats]` and QIDI's Box state.
+  This integration expects `enable_box`, `box_count`, `last_load_slot` and
+  `slot0` through `slotN` in the saved variables. A loaded slot has state 2.
+  If `slot_sync` exists, it must agree with `last_load_slot`.
+- Check the existing physical spool assignments first. At startup the tracker
+  can **replace Moonraker's current active spool** with the saved assignment.
+  An enabled Box with no unambiguous assigned slot clears the active spool.
+- Wait until idle. Back up `printer.cfg`, the previous tracking files and the
+  file configured by `[save_variables]`. Do not edit live saved variables.
 
-## Quick start
+## Install or migrate
 
-**Good news:** with this setup, your Spoolman slot assignments are **saved properly** and are restored **correctly after a printer reboot**.
+1. Upload [spoolman_qidi.cfg](./spoolman_qidi.cfg) to the configuration root.
+2. In `printer.cfg`, replace both old `spoolman_qidi_box1.cfg` and
+   `spoolman_qidi_box2.cfg` includes with a single include. Remove any
+   duplicate inclusions through wildcards. Keep QIDI's own Box configuration.
 
-1) Open **Fluidd → Spoolman → Change Spool**  
-   Assign spools to the **physical Box slots**:
-    - `BOX1_SLOT1` → choose the spool physically loaded in Slot 1
-    - `BOX1_SLOT2` → Slot 2
-    - `BOX1_SLOT3` → Slot 3
-    - `BOX1_SLOT4` → Slot 4
+   ```ini
+   [include box.cfg]
+   # Keep any existing [box_control] section.
+   [include spoolman_qidi.cfg]
+   ```
 
-2) Print normally from **Qidi Studio** (no slicer/profile changes needed).  
-   When the printer uses `T0/T1/T2/T3`, our macros automatically:
-    - read QIDI’s current Tool → Slot mapping (`value_t0..value_t3`)
-    - pick the correct **physical slot**
-    - set the correct **active spool** in Spoolman  
-      → Spoolman subtracts filament from the spool that’s actually printing.
+3. Save and restart Klipper while idle. Wait for Klipper to be ready, then
+   allow up to 36 seconds for automatic selection before printing. Existing
+   lowercase `box1_slot1__spool_id` through `box2_slot4__spool_id` keys are
+   reused. The migration does not copy assignments across Boxes.
+4. In Fluidd, open **Spoolman → Change Spool**. Assign actual spools to the
+   corresponding selector. An empty selector means unassigned. Wait for
+   `QIDI_SPOOL_STATUS` to show matching live and saved values before restarting.
+5. Verify the loaded slot and the active spool in Moonraker. No change to
+   `PRINT_START`, `M603`, slicer profiles, `T0…T15` or generated Box files is
+   required for normal tracking. Remove a legacy unconditional
+   `CLEAR_ACTIVE_SPOOL` from M603 only if you added it for the old setup
+   and it conflicts with your manual-spool workflow.
 
-3) **Important (Fluidd 1.30.x bug):**  
-   Latest QIDI firmware images ship with Fluidd **1.30.x**, which has a bug where spool selections may only “save once” and then revert to old colors after the next change or reboot.  
-   We **fix that bug here** (see: **“Known bug: Fluidd 1.30.x…”** section).
+| Physical position | Fluidd selector | QIDI value |
+| --- | --- | --- |
+| Box 1 A–D | BOX1_SLOT1 through BOX1_SLOT4 | slot0 through slot3 |
+| Box 2 A–D | BOX2_SLOT1 through BOX2_SLOT4 | slot4 through slot7 |
 
-Result: Spoolman always tracks the correct filament, even if QIDI changes tool/slot mapping.
+For one Box, leave the unused selectors empty or remove those four selector
+sections. Additional selectors can follow the same naming convention up to
+`BOX4_SLOT4`. The scan supports indices 0–15. Boxes 3 and 4 are simulation-only.
 
----
+## Operation and limits
 
-## Requirements
+- `QIDI_SPOOL_STATUS` is read-only. It prints the selector values, saved IDs,
+  and tool map for comparison, followed by the expected active ID. The T
+  field is a separate mapping entry. It does not identify a slot's owner.
+  Check the actual Moonraker ID in Fluidd or at `GET /server/spoolman/spool_id`.
+- `QIDI_SPOOL_SYNC` reasserts the current selection. Run it after a Moonraker
+  reconnect or manual change to the global active spool. The macro cannot
+  confirm delivery of Klipper's remote call.
+- While the Box is enabled, exactly one connected slot must report state 2
+  and agree with the loaded slot. Empty, conflicting or unassigned states
+  request a clear. Leaving Box mode releases an active Box selection once.
+  While disabled, disconnected or using external `slot16`, manually selected
+  spools are left alone. Check manual mode before extruding.
+- Selectors restore at startup. The first scan runs about 12 seconds later.
+  A single additional sync at 35 seconds reads the current physical slot
+  again in case Moonraker had not registered its remote methods yet.
+  The watcher checks once per second when Klipper can run delayed commands.
+  After startup it sends requests on transitions, print start/resume or an
+  explicit sync. An unchanged scan writes no saved variables.
+- During long macros a delayed check can run **after an initial purge**.
+  For precise attribution, a host macro can call `QIDI_SPOOL_SYNC` after a
+  confirmed load and before extrusion. The integration does not issue motion,
+  change heaters, initiate a load or override the vendor's T commands.
+- Spoolman measures the extrusion Moonraker observes. The tracker cannot
+  correct historic consumption, infer a spool from color or validate an ID
+  against the physical roll.
 
-- You can open Fluidd and run console commands (Moonraker/Klipper).
-- Spoolman is enabled in `moonraker.cfg` and visible in Fluidd — see https://moonraker.readthedocs.io/en/latest/configuration/#spoolman
-- Spoolman Klipper macros exist — see https://moonraker.readthedocs.io/en/latest/configuration/#setting-the-active-spool-from-klipper
-  - `SET_ACTIVE_SPOOL`
-  - `CLEAR_ACTIVE_SPOOL`
+## Fluidd 1.30.x persistence
 
-If you don’t have those macros, add them at the end of the `printer.cfg`.
+Older Fluidd builds send an uppercase `SAVE_VARIABLE` key for Spoolman.
+On QIDI, a previously saved lowercase key may win, restoring the old spool
+on reboot. See [Fluidd PR #1563](https://github.com/fluidd-core/fluidd/pull/1563).
 
----
+The tracker compares each changed selector to its lowercase saved value and
+repairs a mismatch once, including clearing a selection. This requires a scan
+before power-off. Updated Fluidd normally needs no extra write.
 
-## Install
+### Optional frontend patch
 
-### 1) Add config files
+Prefer an updated Fluidd build when supported. If the printer still serves
+the affected build, [the helper](./patch_fluidd_spoolman_savevars.sh) checks
+the exact indexed JavaScript save expression. Run on the printer in the
+directory containing the helper. Python 3.8 or newer is required.
 
-In Fluidd → **Configuration**:
-
-1) Create `spoolman_qidi_box1.cfg` and paste contents from this repo:  
-   [`spoolman_qidi_box1.cfg`](./spoolman_qidi_box1.cfg)
-2) (Optional) Open `gcode_macro.cfg` → find `M603` macro (unload filament)→ Add `CLEAR_ACTIVE_SPOOL` to the end of M603 (Put it after `M118 Unload finish`):
-
-```ini
-    M118 Unload finish
-    CLEAR_ACTIVE_SPOOL
+```sh
+sh patch_fluidd_spoolman_savevars.sh --check
+# Only for a confirmed uppercase save
+sh patch_fluidd_spoolman_savevars.sh --apply
 ```
 
-This prevents Spoolman from continuing to deduct from the previously active spool after an unload.
+Use `--root /path/to/fluidd` if the active webroot differs from
+`/home/mks/fluidd`. Confirm that the indexed filename matches the one your
+browser loads. A check reads the on-disk file only. The helper backs up one
+bundle outside the webroot, changes one exact expression and leaves an
+already-correct bundle alone. It refuses ambiguous signatures, linked
+bundles, integrity protection and compressed sidecars on writes.
+Hard-refresh Fluidd and confirm the lowercase command in the browser.
+To undo this helper's change, use the backup path it printed.
 
-### 2) Include `spoolman_qidi_box1.cfg`  in `printer.cfg` (order matters)
-
-Open `printer.cfg` and ensure order like this:
-
-```ini
-[include box.cfg]                 # QIDI vendor file (Box logic)
-[include spoolman_qidi_box1.cfg]  # this repo (must be AFTER box.cfg)
+```sh
+sh patch_fluidd_spoolman_savevars.sh --restore /path/from/backup/output.js
 ```
 
-### 3) Restart Klipper
+## Validation and rollback
 
-In Fluidd Console:
+Run `python -m unittest discover -s tests -v` here with Python 3.9+ and Jinja2
+installed. The tests render the real configuration with Klipper delimiters,
+simulate command snapshots, and exercise the patch on temporary files.
 
-```
-RESTART
-```
+An additional offline smoke test runs the vendor's config parser, G-code
+dispatcher, macro and delayed-command handlers, and on-disk save logic.
+With Jinja2 and requests installed and a local checkout of
+[QIDI_Q2](https://github.com/QIDITECH/QIDI_Q2/tree/3f6bcc8bc295ecf067b45345c5bdb2139b287f17/klipper/klippy),
+run `python -B tests/qidi_reference.py /path/to/QIDI_Q2/klipper/klippy`.
+Hardware and the Moonraker call are simulated.
 
----
+On the printer, check startup, a reassignment, a second change, a clear and a
+restart with a spare selector. Restore its original value. At the next
+supervised job verify reuse of a loaded slot, a cross-Box tool change, the
+initial purge and unloading. Record any consumption under the wrong ID.
 
-## Add Spoolman to the Fluidd dashboard
-
-Fluidd → Dashboard → **Adjust Dashboard Layout**  
-Enable widgets:
-- **Spoolman**
-- **Macros**
-
-Save layout, then hard refresh the browser (**Ctrl+F5**).
-
-Tip: Pin `CHEATSHEET_BOX1` in the Macros widget for quick access.
-
----
-
-
-## Debug / “what is set right now?”
-
-Run in Fluidd Console:
-
-```
-CHEATSHEET_BOX1
-```
-
-It prints:
-- the spool_id assigned to each physical slot macro (`BOX1_SLOT1..4`)
-- the current QIDI tool→slot map (`value_t0..value_t3`)
-
----
-
-## Persistence across restarts (important)
-
-Spool selections should survive reboot because Fluidd stores them in `saved_variables.cfg` and we restore them on startup.
-
-If after reboot you see **old spools/colors** coming back, you likely hit the **Fluidd 1.30.x Spoolman SAVE_VARIABLES bug** described below.
-
----
-
-## Known bug: Fluidd 1.30.x saves wrong variable name (spools don’t update after the first change)
-
-### Symptoms
-
-- The **first** time you assign a spool to `BOX1_SLOTn`, it saves.
-- The **second** time you change that slot, it *looks* changed in UI, but after reboot you get the old value again.
-- In Chrome DevTools → Network → WS frames you see commands like:
-
-```
-SAVE_VARIABLE VARIABLE=BOX1_SLOT3__SPOOL_ID VALUE=25
-```
-
-### Why it happens
-
-Klipper’s `save_variables` ends up storing variable names in **lowercase** on disk.
-Older Fluidd (1.30.x) saves Spoolman selections using **uppercase** (`BOX1_SLOT3__SPOOL_ID`), which breaks updates/persistence.
-
-Newer Fluidd fixes this by saving the variable name in **lowercase**:
-`box1_slot3__spool_id`  — see https://github.com/fluidd-core/fluidd/pull/1563
-
-### Fix: patch the Fluidd bundle on the printer (works on QIDI printers)
-
-This is the practical fix if you can’t upgrade Fluidd on your printer.
-
-**What it does:** it edits Fluidd’s compiled JS so it saves `box1_slotX__spool_id` instead of `BOX1_SLOTX__SPOOL_ID`.
-
-1) SSH into the printer and upload  [`patch_fluidd_spoolman_savevars.sh`](./patch_fluidd_spoolman_savevars.sh) to:
-  `/home/mks/printer_data/config/patch_fluidd_spoolman_savevars.sh`
-
-2) Run (copy-paste):
-
-```bash
-bash /home/mks/printer_data/config/patch_fluidd_spoolman_savevars.sh
-```
-
-3) In your browser open Fluidd and do a hard refresh (**Ctrl+Shift+R**).
-
-**Revert:**
-
-The script creates a backup folder `~/fluidd.bak_YYYY-MM-DD_HHMMSS`. Within the same SSH session, the easy way to revert is to run:
-
-```bash
-rm -rf ${FLUIDD_DIR} && cp -a ${BACKUP_DIR} ${FLUIDD_DIR}"
-```
-
----
-
-## Safety notes
-
-- Avoid manually editing `saved_variables.cfg` while the printer is running. Do it only when idle and after a backup.
-- If you really want to do dangerous stuff, you can — just don’t be surprised when it bites you.
-
----
-
-## Multi-box future (not tested)
-
-This repo is structured to scale:
-
-- `spoolman_qidi_box1.cfg`
-- `spoolman_qidi_box2.cfg`(READY)
-- `spoolman_qidi_box2.cfg`(future)
-- etc.
-
-Pattern:
-- `BOX2_SLOT1..4` represent Box2 physical slots
-- Tools `T4..T7` map via `value_t4..value_t7`
-
----
-
+To roll back, restore the previous includes from your backup while idle and
+restart Klipper. Keep the previous files outside auto-included folders until
+needed. Confirm the active spool manually after rollback. Only Fluidd's
+per-slot keys are persisted. Clearing a slot can leave a key set to `None`.

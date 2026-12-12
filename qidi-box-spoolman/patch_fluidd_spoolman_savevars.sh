@@ -1,63 +1,106 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/bin/sh
+# Optional Fluidd 1.30.x workaround for fluidd-core/fluidd#1563.
+# No arguments means inspect only. Debian / Python 3.8+.
+exec python3 - "$@" <<'PY'
+import argparse
+from html.parser import HTMLParser
+import os
+from pathlib import Path
+import re
+import shutil
+import tempfile
+from urllib.parse import urlsplit
 
-# patch_fluidd_spoolman_savevars.sh
-#
-# Purpose:
-#   Fix Fluidd (older 1.30.x builds) Spoolman persistence bug on QIDI printers:
-#   Fluidd saves SAVE_VARIABLE keys as UPPERCASE (e.g. BOX1_SLOT3__SPOOL_ID),
-#   which doesn't persist reliably with Klipper save_variables.
-#   This patch rewrites the compiled Fluidd bundle to use lowercase:
-#     box1_slot3__spool_id
-#
-# What it changes:
-#   - Only files containing "__SPOOL_ID" inside /home/mks/fluidd/
-#   - Rewrites "__SPOOL_ID" -> "__spool_id" on those lines
-#   - Rewrites "toUpperCase()" -> "toLowerCase()" on those lines
-#
-# Safety:
-#   - Makes a full backup of /home/mks/fluidd before changes.
-#
-# Author: Ivantify
-# Usage:
-#   bash /home/mks/printer_data/config/patch_fluidd_spoolman_savevars.sh
 
-FLUIDD_DIR="/home/mks/fluidd"
-STAMP="$(date +%F_%H%M%S)"
-BACKUP_DIR="/home/mks/fluidd.bak_${STAMP}"
+OLD = b'SAVE_VARIABLE VARIABLE=${this.targetMacro.toUpperCase()}__SPOOL_ID VALUE='
+NEW = b'SAVE_VARIABLE VARIABLE=${this.targetMacro.toLowerCase()}__spool_id VALUE='
 
-if [[ ! -d "${FLUIDD_DIR}" ]]; then
-  echo "ERROR: ${FLUIDD_DIR} not found. Edit this script if your Fluidd path differs."
-  exit 1
-fi
 
-echo "==> Backing up ${FLUIDD_DIR} to ${BACKUP_DIR}"
-cp -a "${FLUIDD_DIR}" "${BACKUP_DIR}"
+class Index(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.scripts = []
 
-echo "==> Searching for '__SPOOL_ID' in compiled Fluidd files..."
-mapfile -t FILES < <(grep -Rsl "__SPOOL_ID" "${FLUIDD_DIR}" || true)
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag != 'script' or not attrs.get('src'):
+            return
+        src = urlsplit(attrs['src'])
+        if src.netloc or src.scheme:
+            return
+        path = re.fullmatch(r'(?:\./|/)?(assets/index-[\w-]+\.js)', src.path)
+        if path:
+            self.scripts.append((path.group(1), 'integrity' in attrs))
 
-if [[ ${#FILES[@]} -eq 0 ]]; then
-  echo "Nothing to patch: no '__SPOOL_ID' found under ${FLUIDD_DIR}."
-  echo "If your issue persists, confirm you are editing the served Fluidd folder."
-  exit 0
-fi
 
-echo "Found ${#FILES[@]} file(s) to patch."
-for f in "${FILES[@]}"; do
-  # Keep per-file backup too, just in case
-  cp -a "$f" "${f}.bak"
+def entrypoint(root):
+    page = Index()
+    page.feed((root / 'index.html').read_text(encoding='utf-8'))
+    if len(page.scripts) != 1:
+        raise SystemExit('Expected exactly one local Fluidd index bundle. No change.')
+    name, protected = page.scripts[0]
+    path = root / name
+    if path.resolve() != path or not path.is_file() or protected:
+        raise SystemExit('Missing, linked or integrity-protected bundle. No change.')
+    return path
 
-  # Only touch lines that contain __SPOOL_ID
-  perl -pi -e 'if(/__SPOOL_ID/){s/toUpperCase\(\)/toLowerCase()/g; s/__SPOOL_ID/__spool_id/g;}' "$f"
-done
 
-echo "==> Done."
-echo ""
-echo "Next steps:"
-echo "  1) In your browser: hard refresh Fluidd (Ctrl+Shift+R)."
-echo "  2) Change a spool in Spoolman UI and confirm it sends:"
-echo "       SAVE_VARIABLE VARIABLE=box1_slotX__spool_id VALUE=..."
-echo ""
-echo "Revert:"
-echo "  rm -rf ${FLUIDD_DIR} && cp -a ${BACKUP_DIR} ${FLUIDD_DIR}"
+def replace(path, previous, data):
+    meta = path.stat()
+    temp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    try:
+        with temp:
+            temp.write(data)
+            temp.flush()
+            os.fsync(temp.fileno())
+        if hasattr(os, 'chown'):
+            os.chown(temp.name, meta.st_uid, meta.st_gid)
+        shutil.copymode(path, temp.name)
+        if path.read_bytes() != previous:
+            raise SystemExit('File changed during inspection. No replacement.')
+        os.replace(temp.name, path)
+    finally:
+        Path(temp.name).unlink(missing_ok=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Inspect or patch QIDI Fluidd Spoolman persistence')
+    parser.add_argument('--root', type=Path, default=Path('/home/mks/fluidd'))
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--check', action='store_true', help='inspect only (default)')
+    modes.add_argument('--apply', action='store_true', help='back up and patch the exact match')
+    modes.add_argument('--restore', type=Path, metavar='BACKUP', help='undo this exact patch only')
+    args = parser.parse_args()
+    root = args.root.resolve(strict=True)
+    path = entrypoint(root)
+    original = path.read_bytes()
+    print('Indexed bundle:', path)
+    counts = original.count(OLD), original.count(NEW)
+    if counts not in ((1, 0), (0, 1)) or original.lower().count(b'__spool_id') != 1:
+        raise SystemExit('Unknown, duplicate or mixed signature. No change.')
+    fixed = counts == (0, 1)
+    print('Lowercase fix present.' if fixed else 'Uppercase save detected.')
+    if not (args.apply or args.restore) or (fixed and args.apply):
+        return
+    if any(Path(str(path) + ext).exists() for ext in ('.gz', '.br')):
+        raise SystemExit('Precompressed assets exist. No change.')
+    if args.restore:
+        before = args.restore.read_bytes()
+        if not fixed or before != original.replace(NEW, OLD, 1):
+            raise SystemExit('Backup does not match this version and patch. No change.')
+        replace(path, original, before)
+        print('Original restored. Hard-refresh Fluidd.')
+        return
+    folder = Path(tempfile.mkdtemp(dir=root.parent, prefix='fluidd-spoolman-'))
+    backup = folder / path.name
+    shutil.copy2(path, backup)
+    if backup.read_bytes() != original:
+        raise SystemExit('Backup verification failed. No replacement.')
+    print('Backup:', backup)
+    replace(path, original, original.replace(OLD, NEW, 1))
+    print('Patched one save expression. Hard-refresh Fluidd.')
+
+
+if __name__ == '__main__':
+    main()
+PY
